@@ -5,30 +5,45 @@ import Vision
 // 健康160 iOS 包装应用的窗口控制 / 截图 / OCR / 点击 小工具
 // 用法：h160ui info | shot <path> | ocr <path> | tap <x> <y> | paste <text>
 
-func findWindow() -> [String: Any]? {
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+func matchWindow(_ list: [[String: Any]]) -> [String: Any]? {
     for w in list {
         let owner = w[kCGWindowOwnerName as String] as? String ?? ""
         let name = w[kCGWindowName as String] as? String ?? ""
         guard owner.localizedCaseInsensitiveContains("seekdoctor") || name == "Health 160" else { continue }
         guard (w[kCGWindowLayer as String] as? Int ?? 1) == 0 else { continue }
+        let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        guard (b["Width"] as? Double ?? 0) > 1, (b["Height"] as? Double ?? 0) > 1 else { continue }
         return w
     }
     return nil
 }
 
+// 先找屏幕上的窗口；熄屏 / 窗口在别的桌面时退回全量枚举，由调用方负责激活
+func findWindowEx() -> (window: [String: Any], onscreen: Bool)? {
+    let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    if let w = matchWindow(onScreen) { return (w, true) }
+    let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+    if let w = matchWindow(all) { return (w, false) }
+    return nil
+}
+
+func findWindow() -> [String: Any]? {
+    return findWindowEx()?.window
+}
+
 func printInfo() {
-    guard let w = findWindow() else {
+    guard let found = findWindowEx() else {
         print("{\"error\":\"window not found\"}")
         exit(1)
     }
+    let w = found.window
     let id = w[kCGWindowNumber as String] as? Int ?? 0
     let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
     let x = b["X"] as? Double ?? 0
     let y = b["Y"] as? Double ?? 0
     let width = b["Width"] as? Double ?? 0
     let height = b["Height"] as? Double ?? 0
-    print("{\"id\":\(id),\"x\":\(x),\"y\":\(y),\"w\":\(width),\"h\":\(height)}")
+    print("{\"id\":\(id),\"x\":\(x),\"y\":\(y),\"w\":\(width),\"h\":\(height),\"onscreen\":\(found.onscreen)}")
 }
 
 func capture(to path: String) -> CGImage? {

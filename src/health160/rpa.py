@@ -75,6 +75,7 @@ class AppBooking:
         self._scale = 2.0
         self._img_h = 1082.0
         self._closed_points: set[tuple[float, float]] = set()
+        self._awake: subprocess.Popen | None = None
 
     def _call(self, *args: object, timeout: int = 60) -> str:
         _ensure_helper()
@@ -102,6 +103,34 @@ class AppBooking:
     @staticmethod
     def _running() -> bool:
         return subprocess.run(["pgrep", "-f", APP_PROCESS], capture_output=True, timeout=10).returncode == 0
+
+    # ---------------------------------------------------------------- 屏幕状态
+    def keep_awake(self, seconds: int = 900) -> None:
+        """熄屏时启动的 iOS 包装 App 不会生成窗口，点击也投递不到：先唤醒显示器并保持常亮"""
+        if self._awake and self._awake.poll() is None:
+            return
+        try:
+            self._awake = subprocess.Popen(
+                ["caffeinate", "-d", "-i", "-u", "-t", str(seconds)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise RpaError(f"唤醒屏幕失败：{exc}") from exc
+        time.sleep(1.5)
+
+    def release_awake(self) -> None:
+        proc, self._awake = self._awake, None
+        if proc and proc.poll() is None:
+            proc.terminate()
+
+    @staticmethod
+    def screen_locked() -> bool:
+        try:
+            out = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return '"IOConsoleLocked" = Yes' in out
 
     def quit(self, timeout: float = 6.0) -> None:
         """退出 App，等进程真正结束；包装版 App 常不响应退出事件，超时用 pkill 兜底"""
@@ -131,22 +160,44 @@ class AppBooking:
         if self._running():
             raise RpaError(f"{APP_NAME} 无法退出，请手动结束后再运行")
 
-    def launch(self, timeout: float = 90.0) -> None:
-        """从 /Applications 启动包装版 App，等窗口出现"""
-        if not APP_BUNDLE.exists():
-            raise RpaError(f"没有找到 App：{APP_BUNDLE}")
-        logger.info(f"启动 {APP_BUNDLE}")
+    def _open(self) -> None:
         subprocess.run(["open", "-a", str(APP_BUNDLE)], capture_output=True, timeout=30)
+
+    def _wait_window(self, timeout: float) -> bool:
+        """等窗口出现；窗口被隐藏或在别的桌面时先激活，长时间没有窗口就重新 open 一次"""
         deadline = time.time() + timeout
+        nudge = time.time() + 8
         while time.time() < deadline:
             info = self._try_info()
-            if info:
+            if info and info.get("w") and info.get("onscreen", True):
                 self._win = info
                 self.activate()
                 time.sleep(1.0)
-                return
+                return True
+            if time.time() >= nudge:
+                nudge += 8
+                self.activate()
+                self._open()
             time.sleep(0.8)
-        raise RpaError("启动 App 后没有出现窗口")
+        return False
+
+    def launch(self, timeout: float = 45.0) -> None:
+        """从 /Applications 启动包装版 App，等窗口出现；熄屏导致的窗口缺失会先唤醒屏幕"""
+        if not APP_BUNDLE.exists():
+            raise RpaError(f"没有找到 App：{APP_BUNDLE}")
+        self.keep_awake()
+        if self.screen_locked():
+            raise RpaError("屏幕已锁定，App 自动化无法运行：请解锁屏幕（或在「系统设置 → 锁定屏幕」里关闭锁屏）后重试")
+        for attempt in range(2):
+            if attempt:
+                logger.info(f"没有等到窗口，强制重启 {APP_NAME} 后再试一次")
+                subprocess.run(["pkill", "-9", "-f", APP_PROCESS], capture_output=True, timeout=10)
+                time.sleep(2.0)
+            logger.info(f"启动 {APP_BUNDLE}")
+            self._open()
+            if self._wait_window(timeout):
+                return
+        raise RpaError("启动 App 后没有出现窗口（已唤醒屏幕并重启 App），请检查屏幕是否已锁定、App 是否被隐藏")
 
     def activate(self) -> None:
         try:
@@ -398,6 +449,7 @@ class AppBooking:
 
     def start(self) -> None:
         """退出 App → 从 /Applications 启动 → 等加载 → 关广告 → 停在首页"""
+        self.keep_awake()
         self.quit()
         self._closed_points.clear()
         self.launch()
@@ -459,6 +511,19 @@ class AppBooking:
         if not self.find(self.ocr("guahao_check"), "所有号源"):
             raise RpaError("未能进入挂号排班页")
 
+    _ACTION_WORDS = ("立即预约", "去预约", "挂号", "预约")
+
+    def _slot_button(self, rows: list[Text]) -> Text | None:
+        """按优先级找可预约按钮：先看明确的动作文字，再看带余量的号源行；
+        顶部「挂号」标签和科室旁的「有号」角标位于上方，用 0.55 高度线排除"""
+        actions = [r for r in rows if r.text.strip() in self._ACTION_WORDS and r.cy > 0.55 * self._img_h]
+        if actions:
+            return actions[0]
+        return next(
+            (r for r in rows if ("有号" in r.text or "余" in r.text) and r.cy > 0.55 * self._img_h),
+            None,
+        )
+
     def book(self, doctor: str, hospital: str = "", live: bool = False) -> BookResult:
         self.start()
         try:
@@ -481,16 +546,15 @@ class AppBooking:
                 raise RpaError("误入会员中心，请把 App 切回医生页面后重试")
             if any("无号" in r.text for r in rows):
                 raise NoSlot(f"{doctor} 在 App 内显示无号")
-            slot = next(
-                (r for r in rows if r.text.strip() in {"立即预约", "去预约", "预约"} and r.cy > 0.45 * self._img_h),
-                None,
-            ) or next(
-                (r for r in rows if ("有号" in r.text or "余" in r.text) and r.cy > 0.55 * self._img_h),
-                None,
-            )
+            slot = self._slot_button(rows)
             if slot:
                 self.tap_px(slot.cx, slot.cy)
-                self.wait_text("就诊人", timeout=20, name="confirm_page")
+                try:
+                    self.wait_text("就诊人", timeout=20, name="confirm_page")
+                except RpaError:
+                    logger.info(f"点「{slot.text.strip()}」没有进入确认页，继续找其他号源")
+                    time.sleep(0.8)
+                    continue
                 if not live:
                     return BookResult("dry_run", f"{doctor} 已到确认页（未提交）")
                 self.tap_text("确认", name="submit")
@@ -505,10 +569,13 @@ class AppBooking:
 
 def book_in_app(cfg: Config, slot: Slot, live: bool) -> BookResult:
     hospital = cfg.unit_name or ""
+    app = AppBooking(cfg)
     try:
-        return AppBooking(cfg).book(slot.doctor_name, hospital, live=live)
+        return app.book(slot.doctor_name, hospital, live=live)
     except NoSlot as exc:
         return BookResult("no_slot", str(exc))
     except RpaError as exc:
         logger.info(f"App 自动化失败：{exc}")
         return BookResult("failed", f"App 自动化失败：{exc}")
+    finally:
+        app.release_awake()
