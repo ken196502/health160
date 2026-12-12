@@ -1,0 +1,16 @@
+[project]
+name = "health160"
+version = "0.2.0"
+description = "健康160 号源监控与自动挂号（配置全部来自环境变量）"
+authors = [
+    { name = "Frank Lin", email = "etrobot@outlook.com" }
+]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+health160 = "health160.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13.0"]
+build-backend = "uv_build"

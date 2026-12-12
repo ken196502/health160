@@ -1,0 +1,256 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from dataclasses import replace
+from datetime import date
+
+from . import booker, login, logger, monitor, notify
+from .client import ApiError, Client, LoginRequired
+from .config import Config, load_env
+from .session import load_session
+from .slots import Slot, slots_from_schedule
+from .state import State
+
+EXIT_CONFIG = 2
+EXIT_LOGIN = 3
+EXIT_FAILED = 4
+
+def _build_config(args: argparse.Namespace) -> Config:
+    load_env(getattr(args, "env", None))
+    cfg = Config()
+    overrides = {}
+    if getattr(args, "interval", None):
+        overrides["interval"] = args.interval
+    if getattr(args, "days", None):
+        overrides["days"] = args.days
+    if getattr(args, "live", False):
+        overrides["dry_run"] = False
+        overrides["auto_book"] = True
+    if getattr(args, "dry_run", False):
+        overrides["dry_run"] = True
+    if overrides:
+        cfg = replace(cfg, **overrides)
+    cfg.validate()
+    logger.setup(cfg.log_file)
+    return cfg
+
+def _make_handler(cfg: Config, client: Client):
+    def handle(fresh: list[Slot], current: list[Slot], state: State) -> None:
+        for slot in fresh:
+            doctor = cfg.doctor(slot.doctor_id)
+            link = doctor.page_url(cfg.unit_id, cfg.dep_id) if doctor else ""
+            notify.notify(cfg, f"有号：{slot.doctor_name}", f"{slot.date} {slot.state_msg or slot.state}\n{link}", link)
+
+        if not cfg.auto_book:
+            return
+
+        for slot in current:
+            if state.has_order(slot.slot_key):
+                continue
+            used = state.attempts(slot.slot_key)
+            if used >= cfg.max_book_attempts:
+                continue
+
+            logger.info(f"自动挂号（第 {used + 1} 次尝试）：{slot.describe()}")
+            result = booker.attempt(cfg, client, slot)
+            if result.status == "login_required":
+                state.reset_attempt(slot.slot_key)
+                state.save()
+                logger.info(f"登录态失效：{result.message}")
+                notify.notify(
+                    cfg,
+                    "自动挂号失败：登录态失效",
+                    "在另一个终端运行 uv run health160 login 即可，监控无需重启\n" + result.message,
+                )
+                continue
+
+            state.record_attempt(slot.slot_key, result.status, result.message)
+            state.save()
+            logger.info(f"自动挂号结果：{result.status} | {result.message}")
+
+            if result.status == "success":
+                state.record_order(slot.slot_key, {"order_id": result.order_id, "pay_url": result.pay_url})
+                state.save()
+                notify.notify(
+                    cfg,
+                    "挂号成功，请尽快支付",
+                    f"{result.message}\n{result.pay_url or '请在健康160 App 内支付'}",
+                    result.pay_url,
+                )
+            elif result.status == "dry_run":
+                notify.notify(cfg, "DRY_RUN：可下单", result.message)
+            else:
+                notify.notify(cfg, "自动挂号失败", result.message)
+
+    return handle
+
+def cmd_check(cfg: Config, _args: argparse.Namespace) -> int:
+    client = Client(cfg)
+    result = monitor.scan(cfg, client)
+    for message in result.errors:
+        logger.info(message)
+    for line in result.lines:
+        logger.info(line)
+    if result.slots:
+        for slot in result.slots:
+            logger.info(f"可约：{slot.describe()}")
+        return 0
+    logger.info("当前没有符合条件的号源")
+    return 0
+
+def cmd_watch(cfg: Config, args: argparse.Namespace) -> int:
+    client = Client(cfg)
+    monitor.watch(cfg, client, on_found=_make_handler(cfg, client), once=args.once)
+    return 0
+
+def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
+    try:
+        return login.run_login(cfg, timeout=args.timeout, browser=args.browser, keep_open=args.keep_open)
+    except (RuntimeError, OSError) as exc:
+        logger.info(f"登录未完成：{exc}")
+        return EXIT_FAILED
+
+def cmd_login_check(cfg: Config, _args: argparse.Namespace) -> int:
+    session = load_session(cfg.session_file)
+    if session:
+        age = session.age
+        when = f"{int(age // 60)} 分钟前" if age < 86400 else f"{int(age // 3600)} 小时前"
+        logger.info(f"会话文件：{cfg.session_file}（{when}更新，权限 600）")
+    else:
+        logger.info(f"无会话文件（{cfg.session_file}），使用 .env 中的 Cookie")
+    client = Client(cfg)
+    status = client.login_status()
+    if int(status.get("status") or 0) != 1:
+        logger.info("未登录：请运行 uv run health160 login（监控中也可直接运行，无需重启）")
+        return EXIT_LOGIN
+    logger.info("已登录")
+    try:
+        for member in client.members():
+            logger.info(
+                "就诊人：%s member_id=%s 手机=%s"
+                % (member.get("truename") or member.get("name"), member.get("member_id"), member.get("mobile") or "-")
+            )
+    except (ApiError, LoginRequired) as exc:
+        logger.info(f"读取就诊人失败：{exc}")
+    return 0
+
+def cmd_doctors(cfg: Config, _args: argparse.Namespace) -> int:
+    logger.info(cfg.title())
+    for doctor in cfg.doctors:
+        logger.info(f"{doctor.name} doctor_id={doctor.doctor_id} {doctor.page_url(cfg.unit_id, cfg.dep_id)}")
+    return 0
+
+def cmd_schedule(cfg: Config, args: argparse.Namespace) -> int:
+    client = Client(cfg)
+    doctor = cfg.doctor(args.doctor_id) or next(iter(cfg.doctors))
+    try:
+        slots = slots_from_schedule(client.doctor_schedule(doctor.doctor_id), doctor.doctor_id, doctor.name)
+    except LoginRequired as exc:
+        logger.info(f"需要登录：{exc}")
+        return EXIT_LOGIN
+    except ApiError as exc:
+        logger.info(f"查询失败：{exc}")
+        return EXIT_FAILED
+    if not slots:
+        logger.info("未解析到排班（可能没有号源，或登录态已失效）")
+        return 0
+    for slot in sorted(slots, key=lambda s: (s.date, s.time_text)):
+        logger.info(f"{slot.date} {slot.time_text} {slot.state_msg or slot.state} sch_id={slot.sch_id} detl_id={slot.detl_id}")
+    return 0
+
+def cmd_book(cfg: Config, args: argparse.Namespace) -> int:
+    client = Client(cfg)
+    doctor = cfg.doctor(args.doctor_id) or next(iter(cfg.doctors))
+    slot = Slot(
+        doctor_id=doctor.doctor_id,
+        doctor_name=doctor.name,
+        date=args.date or date.today().isoformat(),
+        sch_id="",
+        detl_id="",
+        state="有号",
+        state_msg="",
+    )
+    logger.info(f"尝试挂号：{slot.describe()} dry_run={cfg.dry_run}")
+    result = booker.attempt(cfg, client, slot)
+    logger.info(f"结果：{result.status} | {result.message}")
+    if result.pay_url:
+        logger.info(f"支付链接：{result.pay_url}")
+        notify.notify(cfg, "挂号成功，请尽快支付", result.message, result.pay_url)
+    if result.status == "login_required":
+        return EXIT_LOGIN
+    return 0 if result.ok else EXIT_FAILED
+
+def cmd_test_notify(cfg: Config, _args: argparse.Namespace) -> int:
+    notify.notify(cfg, "健康160 监控已就绪", "如果你看到这条通知，说明提醒通道正常")
+    return 0
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="health160", description="健康160 号源监控与自动挂号")
+    parser.add_argument("--env", help="指定 .env 文件路径")
+    parser.add_argument("--interval", type=int, help="轮询间隔（秒），等价于 HEALTH160_INTERVAL")
+    parser.add_argument("--days", type=int, help="监控未来几天，等价于 HEALTH160_DAYS")
+    parser.add_argument("--once", action="store_true", help="只轮询一轮（默认命令为 watch 时）")
+    parser.add_argument("--live", action="store_true", help="真实下单（关闭 DRY_RUN）")
+    parser.add_argument("--dry-run", action="store_true", help="强制 DRY_RUN")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("check", help="单次检查号源")
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("watch", help="持续监控（默认命令）")
+    p.add_argument("--once", action="store_true", default=argparse.SUPPRESS, help="只轮询一轮")
+    p.add_argument("--interval", type=int, default=argparse.SUPPRESS, help="轮询间隔（秒）")
+    p.add_argument("--days", type=int, default=argparse.SUPPRESS, help="监控未来几天")
+    p.add_argument("--live", action="store_true", default=argparse.SUPPRESS, help="发现号源后真实下单（关闭 DRY_RUN）")
+    p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="强制 DRY_RUN")
+    p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("login", help="打开本机浏览器登录，自动把 Cookie 写入 .env")
+    p.add_argument("--timeout", type=int, default=300, help="等待登录的秒数，默认 300")
+    p.add_argument("--browser", help="浏览器可执行文件路径，默认自动查找 Chrome/Edge/Brave")
+    p.add_argument("--keep-open", action="store_true", help="完成后不关闭浏览器")
+    p.set_defaults(func=cmd_login)
+
+    p = sub.add_parser("login-check", help="检查登录态与就诊人")
+    p.set_defaults(func=cmd_login_check)
+
+    p = sub.add_parser("doctors", help="列出配置的医生与主页链接")
+    p.set_defaults(func=cmd_doctors)
+
+    p = sub.add_parser("schedule", help="查看某医生的排班（需要登录）")
+    p.add_argument("--doctor-id", dest="doctor_id")
+    p.set_defaults(func=cmd_schedule)
+
+    p = sub.add_parser("book", help="立即尝试挂号")
+    p.add_argument("--doctor-id", dest="doctor_id")
+    p.add_argument("--date", help="就诊日期 YYYY-MM-DD，默认今天")
+    p.add_argument("--live", action="store_true", help="真实提交订单")
+    p.add_argument("--dry-run", action="store_true", help="只演练不提交")
+    p.set_defaults(func=cmd_book)
+
+    p = sub.add_parser("test-notify", help="测试系统通知")
+    p.set_defaults(func=cmd_test_notify)
+
+    return parser
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        args = parser.parse_args(["watch", *(argv if argv is not None else sys.argv[1:])])
+
+    try:
+        cfg = _build_config(args)
+    except ValueError as exc:
+        print(f"配置错误：{exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    try:
+        return int(args.func(cfg, args))
+    except KeyboardInterrupt:
+        logger.info("已停止")
+        return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
