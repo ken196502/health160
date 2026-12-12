@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+import urllib.parse
 from dataclasses import replace
 from datetime import date
 
-from . import booker, login, logger, monitor, notify
+from . import booker, login, logger, monitor, notify, rpa
 from .client import ApiError, Client, LoginRequired
 from .config import Config, load_env
 from .session import load_session
@@ -35,15 +36,59 @@ def _build_config(args: argparse.Namespace) -> Config:
     logger.setup(cfg.log_file)
     return cfg
 
+def _confirm_url(payload: dict) -> str:
+    if not payload:
+        return ""
+    query = urllib.parse.urlencode(
+        {
+            "unit_id": payload.get("unit_id"),
+            "dep_id": payload.get("dep_id"),
+            "doctor_id": payload.get("doctor_id"),
+            "sch_id": payload.get("sch_id"),
+            "detl_id": payload.get("detl_id"),
+            "to_date": payload.get("to_date"),
+        }
+    )
+    return "https://weixin.91160.com/h5/register/confirmOrder/index.html?" + query
+
+def _alert_body(cfg: Config, slot: Slot, link: str) -> str:
+    when = slot.date + (f" {slot.time_text}" if slot.time_text else "")
+    lines = [
+        cfg.title(),
+        f"{slot.doctor_name} {when}（{slot.state_msg or slot.state}）",
+        "立即打开 iPhone 的『健康160』App → 挂号 → 搜索该医生完成预约",
+    ]
+    if link:
+        lines.append(link)
+    return "\n".join(lines)
+
 def _make_handler(cfg: Config, client: Client):
-    def handle(fresh: list[Slot], current: list[Slot], state: State) -> None:
+    # 本次运行一旦成功挂到号就停止，避免给其他医生/时段再下一单
+    success = False
+    history_checked = False
+
+    def handle(fresh: list[Slot], current: list[Slot], state: State) -> bool:
+        nonlocal success, history_checked
         for slot in fresh:
             doctor = cfg.doctor(slot.doctor_id)
             link = doctor.page_url(cfg.unit_id, cfg.dep_id) if doctor else ""
-            notify.notify(cfg, f"有号：{slot.doctor_name}", f"{slot.date} {slot.state_msg or slot.state}\n{link}", link)
+            notify.notify(
+                cfg,
+                f"有号：{slot.doctor_name} {slot.date}",
+                _alert_body(cfg, slot, link),
+                link,
+                "打开医生主页",
+            )
 
         if not cfg.auto_book:
-            return
+            return False
+
+        if not history_checked:
+            history_checked = True
+            if state.data.get("orders"):
+                logger.info(f"已存在挂号记录，本次运行不再自动挂号（如需重新挂号请清空 {cfg.state_file}）")
+        if success or state.data.get("orders"):
+            return success
 
         for slot in current:
             if state.has_order(slot.slot_key):
@@ -53,7 +98,10 @@ def _make_handler(cfg: Config, client: Client):
                 continue
 
             logger.info(f"自动挂号（第 {used + 1} 次尝试）：{slot.describe()}")
-            result = booker.attempt(cfg, client, slot)
+            if cfg.book_mode == "app":
+                result = rpa.book_in_app(cfg, slot, live=not cfg.dry_run)
+            else:
+                result = booker.attempt(cfg, client, slot)
             if result.status == "login_required":
                 state.reset_attempt(slot.slot_key)
                 state.save()
@@ -77,11 +125,20 @@ def _make_handler(cfg: Config, client: Client):
                     "挂号成功，请尽快支付",
                     f"{result.message}\n{result.pay_url or '请在健康160 App 内支付'}",
                     result.pay_url,
+                    "去支付",
                 )
+                success = True
+                break
             elif result.status == "dry_run":
                 notify.notify(cfg, "DRY_RUN：可下单", result.message)
             else:
-                notify.notify(cfg, "自动挂号失败", result.message)
+                confirm_url = _confirm_url(result.payload)
+                text = result.message
+                if confirm_url:
+                    text += f"\n点此打开确认页手动预约（需拖动滑块）：{confirm_url}"
+                notify.notify(cfg, "自动挂号失败，请手动预约", text, confirm_url, "打开确认页")
+
+        return success
 
     return handle
 
@@ -99,9 +156,36 @@ def cmd_check(cfg: Config, _args: argparse.Namespace) -> int:
     logger.info("当前没有符合条件的号源")
     return 0
 
+def _login_expired_alert(cfg: Config) -> None:
+    notify.notify(
+        cfg,
+        "健康160 登录态失效，监控已查不到号源",
+        "Cookie 已过期。另开一个终端运行 uv run health160 login 重新登录即可，监控进程不需要重启。",
+    )
+
+def _startup_alert(cfg: Config, client: Client) -> None:
+    logged_in = "正常" if client.is_logged_in() else "已失效，请运行 uv run health160 login"
+    body = "\n".join(
+        (
+            cfg.title(),
+            "医生：" + "、".join(d.name for d in cfg.doctors),
+            f"每 {cfg.interval} 秒检查一次，覆盖未来 {cfg.days} 天",
+            "自动挂号：" + ("开启" if cfg.auto_book else "关闭"),
+            f"登录态：{logged_in}",
+        )
+    )
+    notify.notify(cfg, "健康160 监控已启动", body)
+
 def cmd_watch(cfg: Config, args: argparse.Namespace) -> int:
     client = Client(cfg)
-    monitor.watch(cfg, client, on_found=_make_handler(cfg, client), once=args.once)
+    _startup_alert(cfg, client)
+    monitor.watch(
+        cfg,
+        client,
+        on_found=_make_handler(cfg, client),
+        once=args.once,
+        on_login_required=lambda: _login_expired_alert(cfg),
+    )
     return 0
 
 def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
@@ -129,7 +213,11 @@ def cmd_login_check(cfg: Config, _args: argparse.Namespace) -> int:
         for member in client.members():
             logger.info(
                 "就诊人：%s member_id=%s 手机=%s"
-                % (member.get("truename") or member.get("name"), member.get("member_id"), member.get("mobile") or "-")
+                % (
+                    member.get("true_name") or member.get("truename") or member.get("name"),
+                    member.get("member_id"),
+                    member.get("true_mobile") or member.get("mobile") or "-",
+                )
             )
     except (ApiError, LoginRequired) as exc:
         logger.info(f"读取就诊人失败：{exc}")
@@ -176,9 +264,30 @@ def cmd_book(cfg: Config, args: argparse.Namespace) -> int:
     logger.info(f"结果：{result.status} | {result.message}")
     if result.pay_url:
         logger.info(f"支付链接：{result.pay_url}")
-        notify.notify(cfg, "挂号成功，请尽快支付", result.message, result.pay_url)
+        notify.notify(cfg, "挂号成功，请尽快支付", result.message, result.pay_url, "去支付")
     if result.status == "login_required":
         return EXIT_LOGIN
+    return 0 if result.ok else EXIT_FAILED
+
+def cmd_book_app(cfg: Config, args: argparse.Namespace) -> int:
+    doctor = args.doctor or (cfg.doctors[0].name if cfg.doctors else "")
+    if not doctor:
+        logger.info("请在 --doctor 指定医生姓名")
+        return EXIT_CONFIG
+    slot = Slot(
+        doctor_id="",
+        doctor_name=doctor,
+        date=args.date or date.today().isoformat(),
+        sch_id="",
+        detl_id="",
+        state="有号",
+        state_msg="",
+    )
+    logger.info(f"App 内挂号：{doctor}（提交={'是' if not cfg.dry_run else '否，仅走到确认页'}）")
+    result = rpa.book_in_app(cfg, slot, live=not cfg.dry_run)
+    logger.info(f"结果：{result.status} | {result.message}")
+    if result.status == "success":
+        notify.notify(cfg, "App 挂号已提交", f"{doctor}\n请尽快在 App 内支付")
     return 0 if result.ok else EXIT_FAILED
 
 def cmd_test_notify(cfg: Config, _args: argparse.Namespace) -> int:
@@ -229,7 +338,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="只演练不提交")
     p.set_defaults(func=cmd_book)
 
-    p = sub.add_parser("test-notify", help="测试系统通知")
+    p = sub.add_parser("book-app", help="用界面自动化在健康160 App 内挂号")
+    p.add_argument("--doctor", help="医生姓名，默认取配置里的第一位")
+    p.add_argument("--date", help="就诊日期 YYYY-MM-DD，仅用于日志")
+    p.add_argument("--live", action="store_true", default=argparse.SUPPRESS, help="真实提交订单")
+    p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="只走到确认页不提交")
+    p.set_defaults(func=cmd_book_app)
+
+    p = sub.add_parser("test-notify", help="测试本机通知与飞书推送")
     p.set_defaults(func=cmd_test_notify)
 
     return parser

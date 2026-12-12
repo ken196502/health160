@@ -77,7 +77,45 @@ def slots_from_date_doctors(rows: list[dict], day: str, doctor_names: dict[str, 
         )
     return slots
 
+PERIOD_LABELS = {"am": "上午", "pm": "下午", "night": "夜间"}
+
+def _slots_from_sch_list(raw: dict, doctor_id: str, doctor_name: str) -> list[Slot]:
+    found: list[Slot] = []
+    for item in raw.get("sch_list") or []:
+        if not isinstance(item, dict):
+            continue
+        sch = item.get("sch")
+        if not isinstance(sch, dict):
+            continue
+        day = _normalize_date(item.get("day") or item.get("date"))
+        for period, entries in sch.items():
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                schedule_id = str(entry.get("schedule_id") or "")
+                if not schedule_id:
+                    continue
+                state = entry.get("y_state")
+                found.append(
+                    Slot(
+                        doctor_id=str(entry.get("doctor_id") or doctor_id),
+                        doctor_name=str(entry.get("doctor_name") or doctor_name),
+                        date=_normalize_date(entry.get("to_date") or day),
+                        sch_id=schedule_id,
+                        detl_id=schedule_id,
+                        state=state_label(state) or str(entry.get("y_state_desc") or ""),
+                        state_msg=str(entry.get("y_state_desc") or ""),
+                        time_text=PERIOD_LABELS.get(period, str(period)),
+                    )
+                )
+    return found
+
 def slots_from_schedule(raw: object, doctor_id: str, doctor_name: str) -> list[Slot]:
+    if isinstance(raw, dict) and isinstance(raw.get("sch_list"), list):
+        return _slots_from_sch_list(raw, doctor_id, doctor_name)
+
     found: list[Slot] = []
 
     def walk(node: object, inherited: dict) -> None:

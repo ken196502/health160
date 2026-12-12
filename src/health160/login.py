@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import base64
+import os
 import socket
 import subprocess
 import time
 from dataclasses import replace
+from pathlib import Path
 
 from . import logger
 from .cdp import CDP, CDPError, http_json
@@ -12,6 +15,7 @@ from .config import Config
 from .session import save_session
 
 LOGIN_URL = "https://weixin.91160.com/user/login.html"
+GATE = "https://wechatgate.91160.com"
 BROWSERS = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
@@ -19,9 +23,9 @@ BROWSERS = [
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
 ]
 LOGIN_JS = (
-    "(async()=>{try{const r=await fetch('/patient_wechat/v1/user/islogined?cid=16',"
-    "{credentials:'include'});const j=await r.json();return (j&&j.data&&j.data.status)||0}"
-    "catch(e){return -1}})()"
+    "(async()=>{try{const r=await fetch('%s/patient_wechat/v1/user/islogined?cid=16',"
+    "{credentials:'include'});const j=await r.json();"
+    "return (j&&j.result_code===1&&j.data&&j.data.status)||0}catch(e){return -1}})()" % GATE
 )
 
 def find_browser(explicit: str | None = None) -> str:
@@ -86,11 +90,18 @@ def cookie_header(cookies: list[dict]) -> str:
 def _access_token(cookies: list[dict]) -> str:
     for cookie in cookies:
         if str(cookie.get("domain") or "").endswith("91160.com") and cookie.get("name") in (
+            "user_key_v2",
             "user_key",
             "access_token",
             "accessToken",
         ):
-            return str(cookie.get("value") or "")
+            value = str(cookie.get("value") or "")
+            try:
+                # user_key_v2 存的是 base64(token)，接口需要解码后的值
+                decoded = base64.b64decode(value, validate=True).decode()
+            except (ValueError, UnicodeDecodeError):
+                return value
+            return decoded if decoded.isprintable() else value
     return ""
 
 def _close_browser(port: int, process: subprocess.Popen) -> None:
@@ -103,6 +114,18 @@ def _close_browser(port: int, process: subprocess.Popen) -> None:
         process.terminate()
     except OSError:
         pass
+
+def _page_url(cdp: CDP) -> str:
+    try:
+        return str(cdp.evaluate("location.href") or "未知")
+    except CDPError:
+        return "页面连接已断开"
+
+def _reconnect(cdp: CDP, port: int) -> CDP:
+    cdp.close()
+    page = _pick_page(port)
+    logger.info(f"已重新连接页面：{page.get('url') or page.get('id')}")
+    return CDP(page["webSocketDebuggerUrl"], timeout=30)
 
 def run_login(cfg: Config, timeout: int = 300, browser: str | None = None, keep_open: bool = False) -> int:
     executable = find_browser(browser)
@@ -136,12 +159,18 @@ def run_login(cfg: Config, timeout: int = 300, browser: str | None = None, keep_
         while time.time() < deadline:
             try:
                 status = int(cdp.evaluate(LOGIN_JS, await_promise=True) or 0)
-            except (CDPError, TypeError, ValueError):
+                # 接口返回结构可能变化，Cookie 里出现 user_key 也算登录成功
+                if status != 1 and _access_token(cdp.cookies()):
+                    status = 1
+            except (CDPError, OSError, TypeError, ValueError) as exc:
+                logger.info(f"页面连接异常，重新连接：{exc}")
                 status = 0
+                cdp = _reconnect(cdp, port)
+
             if status == 1:
                 break
             if time.time() - last_hint >= 10:
-                logger.info("等待登录中…（在浏览器里登录后会自动继续）")
+                logger.info(f"等待登录中…（当前页面：{_page_url(cdp)}）")
                 last_hint = time.time()
             time.sleep(1.5)
         else:
@@ -175,7 +204,7 @@ def run_login(cfg: Config, timeout: int = 300, browser: str | None = None, keep_
             save_session(session_path, header, token, member_id)
         logger.info(
             "就诊人：%s（member_id=%s）；共 %d 位"
-            % (member.get("truename") or member.get("name") or "-", member_id or "-", len(members))
+            % (member.get("true_name") or member.get("truename") or member.get("name") or "-", member_id or "-", len(members))
         )
     else:
         logger.info("未读取到就诊人，可稍后运行 health160 login-check 查看")

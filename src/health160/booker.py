@@ -47,8 +47,9 @@ def build_payload(cfg: Config, slot: Slot, member_id: str, member: dict, confirm
         "doctor_id": _int(sch_detl.get("doctor_id") or slot.doctor_id),
         "disease_id": 0,
         "inte_code": member.get("inte_code") or "",
-        "mobile": member.get("mobile") or "",
-        "is_today_guahao": _int(member.get("is_today_guahao")),
+        "mobile": member.get("true_mobile") or member.get("mobile") or "",
+        "is_today_guahao": 0,
+        "is_buy_ping_equity": 0,
         "visit": _int(sch_detl.get("srcext_type")),
     }
 
@@ -71,7 +72,8 @@ def attempt(cfg: Config, client: Client, slot: Slot) -> BookResult:
 
         confirm = client.confirm_sch_detl(chosen.sch_id, chosen.detl_id, chosen.doctor_id, member_id)
         if confirm.get("is_sch_detl_active") is False:
-            return BookResult("no_slot", f"{chosen.describe()} 已失效")
+            # 服务端可能因号源刷新而标记失效，仍尝试提交，由最终结果决定
+            logger.info(f"{chosen.describe()} 确认接口返回失效，继续尝试提交")
 
         payload = build_payload(cfg, chosen, member_id, member, confirm)
         if cfg.dry_run:
@@ -86,9 +88,9 @@ def attempt(cfg: Config, client: Client, slot: Slot) -> BookResult:
     try:
         data = client.submit_order(payload)
     except LoginRequired as exc:
-        return BookResult("login_required", str(exc))
+        return BookResult("login_required", str(exc), payload=payload)
     except ApiError as exc:
-        return BookResult("failed", str(exc))
+        return BookResult("failed", str(exc), payload=payload)
 
     pay_url = str(data.get("url") or "")
     order_id = str(data.get("yuyue_id") or data.get("order_id") or "")

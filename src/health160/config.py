@@ -106,9 +106,18 @@ class Config:
 
     auto_book: bool = field(default_factory=lambda: _env_bool("HEALTH160_AUTO_BOOK", False))
     dry_run: bool = field(default_factory=lambda: _env_bool("HEALTH160_DRY_RUN", True))
+    book_mode: str = field(default_factory=lambda: (_env("HEALTH160_BOOK_MODE") or "api").lower())
     max_book_attempts: int = field(default_factory=lambda: _env_int("HEALTH160_MAX_BOOK_ATTEMPTS", 2))
 
     notify_webhook: str = field(default_factory=lambda: _env("HEALTH160_NOTIFY_WEBHOOK"))
+    feishu_webhook: str = field(default_factory=lambda: _env("HEALTH160_FEISHU_WEBHOOK"))
+    feishu_secret: str = field(default_factory=lambda: _env("HEALTH160_FEISHU_SECRET"))
+    feishu_app_id: str = field(default_factory=lambda: _env("HEALTH160_FEISHU_APP_ID"))
+    feishu_app_secret: str = field(default_factory=lambda: _env("HEALTH160_FEISHU_APP_SECRET"))
+    feishu_receive_id: str = field(default_factory=lambda: _env("HEALTH160_FEISHU_RECEIVE_ID"))
+    feishu_receive_id_type: str = field(
+        default_factory=lambda: _env("HEALTH160_FEISHU_RECEIVE_ID_TYPE") or "chat_id"
+    )
     open_on_alert: bool = field(default_factory=lambda: _env_bool("HEALTH160_OPEN_ON_ALERT", False))
     state_dir: Path = field(
         default_factory=lambda: Path(_env("HEALTH160_STATE_DIR") or PROJECT_ROOT / ".health160").expanduser()

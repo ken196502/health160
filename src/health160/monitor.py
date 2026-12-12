@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from . import logger
-from .client import ApiError, Client
+from .client import ApiError, Client, LoginRequired
 from .config import Config
 from .slots import Slot, slots_from_date_doctors
 from .state import State
@@ -16,6 +16,7 @@ class ScanResult:
     slots: list[Slot] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    login_required: bool = False
 
 def days_to_scan(cfg: Config, today: date | None = None) -> list[str]:
     if cfg.wanted_dates:
@@ -29,6 +30,11 @@ def scan(cfg: Config, client: Client) -> ScanResult:
     for day in days_to_scan(cfg):
         try:
             rows = client.date_doctors(day)
+        except LoginRequired as exc:
+            # Cookie 失效后后面几天也会失败，直接结束本轮扫描
+            result.login_required = True
+            result.errors.append(f"{day} 查询失败: {exc}")
+            break
         except ApiError as exc:
             result.errors.append(f"{day} 查询失败: {exc}")
             continue
@@ -47,7 +53,13 @@ def scan(cfg: Config, client: Client) -> ScanResult:
         result.slots.extend(slots_from_date_doctors(rows, day, names))
     return result
 
-def watch(cfg: Config, client: Client, on_found=None, once: bool = False) -> None:
+def watch(
+    cfg: Config,
+    client: Client,
+    on_found=None,
+    once: bool = False,
+    on_login_required=None,
+) -> None:
     state = State(cfg.state_file)
     logger.info(
         "监控启动：%s | 医生 %s | 每 %s 秒 | 未来 %s 天 | 自动挂号=%s%s"
@@ -61,10 +73,17 @@ def watch(cfg: Config, client: Client, on_found=None, once: bool = False) -> Non
         )
     )
 
+    expired = False
     while True:
         result = scan(cfg, client)
         for message in result.errors:
             logger.info(message)
+
+        # Cookie 失效时只在状态变化时提醒一次，避免每轮重复推送
+        if result.login_required != expired:
+            expired = result.login_required
+            if expired and on_login_required:
+                on_login_required()
 
         fresh = [slot for slot in result.slots if state.alert_once(slot.alert_key)]
         state.forget_missing_alerts({slot.alert_key for slot in result.slots})
@@ -73,8 +92,9 @@ def watch(cfg: Config, client: Client, on_found=None, once: bool = False) -> Non
 
         for slot in fresh:
             logger.info(f"发现号源：{slot.describe()}")
-        if on_found:
-            on_found(fresh, result.slots, state)
+        if on_found and on_found(fresh, result.slots, state):
+            logger.info("挂号成功，监控结束（不再重复挂号）")
+            return
         if not fresh:
             summary = " | ".join(result.lines[:12]) or "未返回排班"
             logger.info(f"本轮无新号源。{summary}")
