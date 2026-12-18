@@ -15,6 +15,7 @@ from .session import apply_session, load_session
 
 GATE = "https://wechatgate.91160.com"
 UNIGATE = "https://unigate.91160.com"
+APP_GATE = "https://patientgate.91160.com"
 UNI_KEY = base64.b64decode("WLeO6ojQ/p6Mb2zpYSX0aQ==")
 UNI_IV = base64.b64decode("w/j23iT13YyrsnBKwkg1sg==")
 UA = (
@@ -107,10 +108,16 @@ class Client:
         headers["traceid"] = self._trace_id()
 
         last_error: Exception | None = None
+        # 显式禁用系统代理：抓包工具（Charles 等）开着时会导致 SSL 校验失败，
+        # 监控不能因为本机开了代理就全盲
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=self._ssl),
+        )
         for attempt in range(self.retries):
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout, context=self._ssl) as resp:
+                with opener.open(req, timeout=self.timeout) as resp:
                     return resp.read().decode("utf-8", "replace")
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
@@ -277,3 +284,78 @@ class Client:
     def submit_order(self, payload: dict) -> dict:
         data = self._unigate_post("/wechatgate/guahao/v1/order/submit", {}, payload)
         return data if isinstance(data, dict) else {}
+
+    # ------------------------------------------------ App 通道（patientgate）
+    def _app_sm4(self, params: dict) -> str:
+        query = {k: v for k, v in params.items() if v not in (None, "")}
+        plain = "&".join(
+            f"{urllib.parse.quote(key, safe='')}={urllib.parse.quote(str(query[key]), safe='')}"
+            for key in sorted(query)
+        )
+        return base64.b64encode(sm4.cbc_encrypt(plain.encode(), UNI_KEY, UNI_IV)).decode()
+
+    def _app_params(self) -> dict:
+        return {
+            "cid": self.cfg.app_cid,
+            "version": self.cfg.app_version,
+            "city_id": self._city_id,
+            "sc_distinct_id": self._user_id or str(self.cfg.member_id),
+            "accessToken": self.cfg.access_token,
+            "user_key": self.cfg.app_user_key or self.cfg.access_token,
+            "trace_id": self._trace_id(),
+        }
+
+    @staticmethod
+    def _app_parse(path: str, raw: str) -> object:
+        """patientgate 的信封是 {"code":1,"data":"<SM4 密文>"}"""
+        try:
+            envelope = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ApiError(f"接口返回非 JSON {path}: {raw[:200]}") from exc
+        if not isinstance(envelope, dict):
+            raise ApiError(f"接口返回结构异常 {path}: {raw[:200]}")
+        # 两种信封：{"result_code":1,"error_code":"200"} 与 {"code":1,"data":"<密文>"}
+        ok = str(envelope.get("result_code", envelope.get("code"))) in {"1", "0"}
+        if not ok:
+            message = envelope.get("error_msg") or envelope.get("msg") or envelope.get("message") or raw[:200]
+            raise ApiError(f"{path}: {message}", str(envelope.get("error_code") or envelope.get("code") or ""), envelope)
+        data = envelope.get("data")
+        if isinstance(data, str) and data:
+            try:
+                return json.loads(Client._unwrap(raw))
+            except (ApiError, ValueError, json.JSONDecodeError):
+                return data
+        return data
+
+    def app_order_check(self, payload: dict) -> object:
+        """App 的号源校验接口，失败不占号，用来验证 token 是否仍然有效"""
+        self._sync_session()
+        self._ensure_auth()
+        params = {**self._app_params(), "sch_id": payload.get("sch_id"), "detl_id": payload.get("detl_id"),
+                  "doctor_id": payload.get("doctor_id"), "to_date": payload.get("to_date"),
+                  "unit_id": payload.get("unit_id"), "dep_id": payload.get("dep_id"),
+                  "mid": payload.get("mid"), "token": self.cfg.app_token}
+        cipher = self._app_sm4(params)
+        url = (
+            f"{UNIGATE}/patientgate/guahao/v1/order/check?"
+            + urllib.parse.urlencode({"cid": self.cfg.app_cid, "version": self.cfg.app_version,
+                                      "secUniGetData": cipher})
+        )
+        return self._app_parse("/patientgate/guahao/v1/order/check",
+                               self._send("/patientgate/guahao/v1/order/check", url))
+
+    def app_submit_order(self, payload: dict) -> dict:
+        self._sync_session()
+        self._ensure_auth()
+        url = (
+            f"{UNIGATE}/patientgate/guahao/v1/order/submit?"
+            + urllib.parse.urlencode({"cid": self.cfg.app_cid, "version": self.cfg.app_version,
+                                      "user_key": self.cfg.app_user_key or self.cfg.access_token})
+        )
+        body = json.dumps(
+            {"secUniPostData": base64.b64encode(
+                sm4.cbc_encrypt(json.dumps(payload).encode(), UNI_KEY, UNI_IV)).decode()}
+        ).encode()
+        data = self._app_parse("/patientgate/guahao/v1/order/submit",
+                               self._send("/patientgate/guahao/v1/order/submit", url, json_body=body))
+        return data if isinstance(data, dict) else {"data": data}

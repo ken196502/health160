@@ -98,11 +98,30 @@ class Config:
         )
     )
     schedule_retry: int = field(default_factory=lambda: _env_int("HEALTH160_SCHEDULE_RETRY", 3))
+    # 每隔多久推送一次监控总结（秒），0 表示关闭
+    summary_interval: int = field(default_factory=lambda: _env_int("HEALTH160_SUMMARY_INTERVAL", 86400))
 
     cookie: str = field(default_factory=lambda: _env("HEALTH160_COOKIE"))
     access_token: str = field(default_factory=lambda: _env("HEALTH160_ACCESS_TOKEN"))
     cid: str = field(default_factory=lambda: _env("HEALTH160_CID", "16"))
     member_id: str = field(default_factory=lambda: _env("HEALTH160_MEMBER_ID"))
+
+    # App 通道（patientgate）直连下单用：从 App 抓包得到，会过期。
+    # 现状（已验证）：直连提交会报「验证失败，请刷新预约页面重新提交订单!」。
+    # 根因不是 csrf 缺失——用 CDP 打开真实 H5 确认页，页面自身请求 confirm_sch_detl
+    # 也只返回 is_sch_detl_active=false、csrf_token 为空，前端随即提示「排班号源已过期」；
+    # app_token 是渠道标识（base64 => "24_fouson@290_IOS"），并非 csrf。
+    # 更可能是 App 的 order/check 预锁缺失（真正的 check 在 patientgate，需活的
+    # NYKJSHADOW_v2 会话，约 2 小时过期）。生产下单请继续用 HEALTH160_BOOK_MODE=app。
+    app_token: str = field(default_factory=lambda: _env("HEALTH160_APP_TOKEN"))
+    app_user_key: str = field(default_factory=lambda: _env("HEALTH160_APP_USER_KEY"))
+    app_mid: str = field(default_factory=lambda: _env("HEALTH160_APP_MID"))
+    app_mobile: str = field(default_factory=lambda: _env("HEALTH160_APP_MOBILE"))
+    app_cid: str = field(default_factory=lambda: _env("HEALTH160_APP_CID") or "24")
+    app_version: str = field(default_factory=lambda: _env("HEALTH160_APP_VERSION") or "7.9.2.3")
+    app_device_id: str = field(
+        default_factory=lambda: _env("HEALTH160_APP_DEVICE_ID") or "550334a624ad436eaef0bba2db015022"
+    )
 
     auto_book: bool = field(default_factory=lambda: _env_bool("HEALTH160_AUTO_BOOK", False))
     dry_run: bool = field(default_factory=lambda: _env_bool("HEALTH160_DRY_RUN", True))

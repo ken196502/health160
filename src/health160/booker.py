@@ -53,7 +53,47 @@ def build_payload(cfg: Config, slot: Slot, member_id: str, member: dict, confirm
         "visit": _int(sch_detl.get("srcext_type")),
     }
 
-def attempt(cfg: Config, client: Client, slot: Slot) -> BookResult:
+def build_app_payload(cfg: Config, payload: dict, client: Client, member_id: str) -> dict:
+    """在通用 payload 上补齐 App 通道（patientgate）要求的字段"""
+    import time as _time
+
+    return {
+        **payload,
+        "f_id": _int(client._user_id),
+        "sc_distinct_id": _int(client._user_id),
+        "mid": _int(member_id),
+        "token": cfg.app_token,
+        "user_key": cfg.app_user_key or cfg.access_token,
+        "mobile": cfg.app_mobile or payload.get("mobile") or "",
+        "inte_code": payload.get("inte_code") or "+86",
+        "version": cfg.app_version,
+        "device_id": cfg.app_device_id,
+        "device_no": "iPad8,6",
+        "manufacturer": "Apple",
+        "system_version": "17.0",
+        "network_type": 1,
+        "network_operator": "unknown",
+        "curpageid": "reginfo_confirm",
+        "query_times": 1,
+        "rand_str": "",
+        "ticket": "",
+        "service_environment": "",
+        "idfa": "",
+        "pushtime": int(_time.time() * 1000),
+        "current_areaid": 8,
+        "current_city": 5,
+        "custom_city": 5,
+        "custom_lat": 22.53710515779491,
+        "custom_lng": 113.95357637475854,
+        "gh_dep_id": 0,
+        "yuyue_user_type": 0,
+        "emergency_contact": "",
+        "emergency_contactphone": "",
+    }
+
+
+def attempt(cfg: Config, client: Client, slot: Slot, mode: str = "") -> BookResult:
+    mode = (mode or cfg.book_mode or "api").lower()
     if not client.is_logged_in():
         return BookResult("login_required", "登录态无效，请更新 HEALTH160_COOKIE / HEALTH160_ACCESS_TOKEN")
 
@@ -76,7 +116,14 @@ def attempt(cfg: Config, client: Client, slot: Slot) -> BookResult:
             logger.info(f"{chosen.describe()} 确认接口返回失效，继续尝试提交")
 
         payload = build_payload(cfg, chosen, member_id, member, confirm)
+        if mode == "appapi":
+            payload = build_app_payload(cfg, payload, client, member_id)
         if cfg.dry_run:
+            if mode == "appapi":
+                # 只做 App 的号源校验，不提交，用来验证 token 是否还有效
+                check = client.app_order_check(payload)
+                logger.info(f"[dry-run] App 校验结果: {str(check)[:400]}")
+                return BookResult("dry_run", f"DRY_RUN，App 通道可下单 {chosen.describe()}", payload=payload)
             masked = {**payload, "mobile": "***"}
             logger.info(f"[dry-run] 下单参数: {masked}")
             return BookResult("dry_run", f"DRY_RUN，可下单 {chosen.describe()}", payload=payload)
@@ -86,7 +133,7 @@ def attempt(cfg: Config, client: Client, slot: Slot) -> BookResult:
         return BookResult("failed", str(exc))
 
     try:
-        data = client.submit_order(payload)
+        data = client.app_submit_order(payload) if mode == "appapi" else client.submit_order(payload)
     except LoginRequired as exc:
         return BookResult("login_required", str(exc), payload=payload)
     except ApiError as exc:

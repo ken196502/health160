@@ -1,21 +1,36 @@
 import Cocoa
+import ApplicationServices
 import CoreGraphics
 import Vision
 
-// 健康160 iOS 包装应用的窗口控制 / 截图 / OCR / 点击 小工具
-// 用法：h160ui info | shot <path> | ocr <path> | tap <x> <y> | paste <text>
+// 健康160 iOS 包装应用的窗口控制 / 截图 / OCR / 点击 / 控件树 小工具
+// 用法：h160ui info | shot <path> | ocr <path> | tap <x> <y> | paste <text> | axtree | axpress <needle> [extra]
 
+// 主窗口的标题精确等于 "Health 160"；启动过程中标题可能还没设上，此时退而求其次选手机竖屏大小的窗口，
+// 避开 App 自带的 1920x24 辅助条和 0x0 的占位窗口
 func matchWindow(_ list: [[String: Any]]) -> [String: Any]? {
+    var best: (score: Int, window: [String: Any])? = nil
     for w in list {
         let owner = w[kCGWindowOwnerName as String] as? String ?? ""
         let name = w[kCGWindowName as String] as? String ?? ""
-        guard owner.localizedCaseInsensitiveContains("seekdoctor") || name == "Health 160" else { continue }
+        let isApp = owner.localizedCaseInsensitiveContains("seekdoctor")
+            || owner == "Health 160"
+            || name == "Health 160"
+        guard isApp else { continue }
         guard (w[kCGWindowLayer as String] as? Int ?? 1) == 0 else { continue }
         let b = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
-        guard (b["Width"] as? Double ?? 0) > 1, (b["Height"] as? Double ?? 0) > 1 else { continue }
-        return w
+        let width = b["Width"] as? Double ?? 0
+        let height = b["Height"] as? Double ?? 0
+        guard width > 1, height > 1 else { continue }
+        let named = name == "Health 160"
+        let appSized = height >= 100
+        guard named || appSized else { continue }
+        let score = (named ? 100 : 0) + (appSized ? 50 : 0)
+        if best == nil || score > best!.score {
+            best = (score, w)
+        }
     }
-    return nil
+    return best?.window
 }
 
 // 先找屏幕上的窗口；熄屏 / 窗口在别的桌面时退回全量枚举，由调用方负责激活
@@ -76,19 +91,22 @@ func runOCR(_ path: String) {
     }
     let width = Double(cg.width)
     let height = Double(cg.height)
-    var lines: [String] = []
+    var items: [[String: Any]] = []
     for observation in request.results ?? [] {
         guard let candidate = observation.topCandidates(1).first else { continue }
         let bb = observation.boundingBox
-        let x = bb.minX * width
-        let y = (1 - bb.maxY) * height
-        let w = bb.width * width
-        let h = bb.height * height
-        let text = candidate.string.replacingOccurrences(of: "\"", with: "'")
-        lines.append(String(format: "{\"text\":\"%@\",\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,\"conf\":%.2f}",
-                            text, x, y, w, h, candidate.confidence))
+        items.append([
+            "text": candidate.string,
+            "x": bb.minX * width,
+            "y": (1 - bb.maxY) * height,
+            "w": bb.width * width,
+            "h": bb.height * height,
+            "conf": Double(candidate.confidence),
+        ])
     }
-    print("[" + lines.joined(separator: ",") + "]")
+    // 用 JSONSerialization 输出，OCR 文本里的引号/反斜杠/换行才不会破坏 JSON
+    let data = (try? JSONSerialization.data(withJSONObject: items, options: [])) ?? Data("[]".utf8)
+    print(String(data: data, encoding: .utf8) ?? "[]")
 }
 
 func tap(x: Double, y: Double) {
@@ -235,14 +253,177 @@ func scroll(by dy: Int32, times: Int) {
     }
 }
 
+// 锁屏状态：CGSSessionScreenIsLocked 是系统权威标记；displayAsleep 用于区分「熄屏但未锁」
+func printLockState() {
+    var locked = false
+    if let dict = CGSessionCopyCurrentDictionary() as NSDictionary? {
+        locked = (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+    let asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    print("{\"locked\":\(locked),\"displayAsleep\":\(asleep)}")
+}
+
+// ---------------------------------------------------------------- 控件树（AX）
+// 关注列表、医生页的 WebView 内容会作为 AXStaticText/AXButton 暴露，可读文字且可 AXPress；
+// 排班页的内容不进控件树，那边仍然只能靠截图 OCR。AX 只需要「辅助功能」权限，不需要屏幕录制。
+
+func axValue(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success else { return nil }
+    return v
+}
+
+func axText(_ el: AXUIElement) -> String {
+    for key in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+        if let s = axValue(el, key) as? String, !s.isEmpty { return s }
+    }
+    return ""
+}
+
+func axRect(_ el: AXUIElement) -> (x: Double, y: Double, w: Double, h: Double) {
+    var p = CGPoint.zero
+    var s = CGSize.zero
+    if let v = axValue(el, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() {
+        AXValueGetValue(v as! AXValue, .cgPoint, &p)
+    }
+    if let v = axValue(el, kAXSizeAttribute), CFGetTypeID(v) == AXValueGetTypeID() {
+        AXValueGetValue(v as! AXValue, .cgSize, &s)
+    }
+    return (Double(p.x), Double(p.y), Double(s.width), Double(s.height))
+}
+
+func axActions(_ el: AXUIElement) -> [String] {
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(el, &names) == .success, let arr = names as? [String] else { return [] }
+    return arr
+}
+
+// 从窗口根节点开始遍历，避开菜单栏里的噪音节点
+func axWindowRoot() -> AXUIElement? {
+    guard let w = findWindow(), let pid = w[kCGWindowOwnerPID as String] as? Int32 else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    if let wins = axValue(app, kAXWindowsAttribute) as? [AXUIElement], let first = wins.first {
+        return first
+    }
+    if let main = axValue(app, kAXMainWindowAttribute), CFGetTypeID(main) == AXUIElementGetTypeID() {
+        return (main as! AXUIElement)
+    }
+    return nil
+}
+
+var axWalked = 0
+
+// 返回 false 表示停止继续深入该节点；用逐个访问的方式限制总量，避免 WebView 树太大卡住
+func axWalk(_ el: AXUIElement, _ depth: Int, _ visit: (AXUIElement) -> Bool) {
+    axWalked += 1
+    if depth > 22 || axWalked > 2500 { return }
+    if !visit(el) { return }
+    if let kids = axValue(el, kAXChildrenAttribute) as? [AXUIElement] {
+        for k in kids { axWalk(k, depth + 1, visit) }
+    }
+}
+
+func dumpAX() {
+    guard let root = axWindowRoot() else {
+        print("[]")
+        return
+    }
+    var items: [[String: Any]] = []
+    axWalked = 0
+    axWalk(root, 0) { el in
+        let text = axText(el)
+        if !text.isEmpty {
+            let r = axRect(el)
+            items.append([
+                "role": (axValue(el, kAXRoleAttribute) as? String) ?? "",
+                "text": text,
+                "x": r.x, "y": r.y, "w": r.w, "h": r.h,
+                "actions": axActions(el),
+            ])
+        }
+        return true
+    }
+    let data = (try? JSONSerialization.data(withJSONObject: items, options: [])) ?? Data("[]".utf8)
+    print(String(data: data, encoding: .utf8) ?? "[]")
+}
+
+// 点包含 needle 的元素（exact=true 时要求去空白后精确相等；可选再限定 extra，例如医院名）；多个匹配时取面积最大的那个
+func pressAX(_ needle: String, extra: String, exact: Bool = false) {
+    guard !needle.isEmpty else {
+        print("{\"pressed\":false}")
+        return
+    }
+    guard let root = axWindowRoot() else {
+        print("{\"pressed\":false,\"error\":\"window not found\"}")
+        return
+    }
+    var best: (area: Double, el: AXUIElement, text: String)?
+    axWalked = 0
+    axWalk(root, 0) { el in
+        let text = axText(el)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = exact ? (trimmed == needle) : text.contains(needle)
+        if !text.isEmpty, matched, extra.isEmpty || text.contains(extra),
+           axActions(el).contains("AXPress") {
+            let r = axRect(el)
+            let area = r.w * r.h
+            if best == nil || area > best!.area {
+                best = (area, el, text)
+            }
+        }
+        return true
+    }
+    guard let hit = best else {
+        print("{\"pressed\":false}")
+        return
+    }
+    let done = AXUIElementPerformAction(hit.el, kAXPressAction as CFString) == .success
+    let payload: [String: Any] = ["pressed": done, "target": hit.text]
+    let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+    print(String(data: data, encoding: .utf8) ?? "{}")
+}
+
+// 按屏幕坐标找最小的可点击按钮控件（包括无文字的图标按钮）并触发 AXPress
+func pressAXAt(x: Double, y: Double) {
+    guard let root = axWindowRoot() else {
+        print("{\"pressed\":false,\"error\":\"window not found\"}")
+        return
+    }
+    var best: (area: Double, el: AXUIElement, text: String)?
+    axWalked = 0
+    axWalk(root, 0) { el in
+        let r = axRect(el)
+        guard r.w > 0, r.h > 0, r.w <= 80, r.h <= 80 else { return true }
+        guard x >= r.x, x <= r.x + r.w, y >= r.y, y <= r.y + r.h else { return true }
+        let role = (axValue(el, kAXRoleAttribute) as? String) ?? ""
+        if role == "AXButton" || role == "AXImage", axActions(el).contains("AXPress") {
+            let area = r.w * r.h
+            if best == nil || area < best!.area {
+                best = (area, el, axText(el))
+            }
+        }
+        return true
+    }
+    guard let hit = best else {
+        print("{\"pressed\":false}")
+        return
+    }
+    let done = AXUIElementPerformAction(hit.el, kAXPressAction as CFString) == .success
+    let payload: [String: Any] = ["pressed": done, "target": hit.text]
+    let data = (try? JSONSerialization.data(withJSONObject: payload, options: [])) ?? Data("{}".utf8)
+    print(String(data: data, encoding: .utf8) ?? "{}")
+}
+
 let args = CommandLine.arguments
 guard args.count >= 2 else {
-    print("usage: h160ui info|shot|ocr|tap|paste")
+    print("usage: h160ui info|shot|ocr|tap|paste|lockstate|axtree|axpress")
     exit(2)
 }
 switch args[1] {
 case "info":
     printInfo()
+case "lockstate":
+    printLockState()
 case "shot":
     let path = args.count > 2 ? args[2] : "/tmp/h160_win.png"
     if let image = capture(to: path) {
@@ -261,6 +442,21 @@ case "scroll":
     scroll(by: Int32(args[2]) ?? -800, times: args.count > 3 ? (Int(args[3]) ?? 3) : 3)
 case "findclose":
     findCloseButton(args.count > 2 ? args[2] : "/tmp/h160_win.png")
+case "axtree":
+    dumpAX()
+case "axpress":
+    var exact = false
+    var positional: [String] = []
+    for a in args.dropFirst(2) {
+        if a == "--exact" {
+            exact = true
+        } else {
+            positional.append(a)
+        }
+    }
+    pressAX(positional.first ?? "", extra: positional.count > 1 ? positional[1] : "", exact: exact)
+case "axpressat":
+    pressAXAt(x: Double(args[2]) ?? 0, y: Double(args[3]) ?? 0)
 default:
     print("unknown command")
     exit(2)

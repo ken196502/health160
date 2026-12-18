@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import time
 import urllib.parse
 from dataclasses import replace
 from datetime import date
 
 from . import booker, login, logger, monitor, notify, rpa
 from .client import ApiError, Client, LoginRequired
-from .config import Config, load_env
+from .config import Config, Doctor, load_env
 from .session import load_session
 from .slots import Slot, slots_from_schedule
 from .state import State
@@ -16,6 +18,12 @@ from .state import State
 EXIT_CONFIG = 2
 EXIT_LOGIN = 3
 EXIT_FAILED = 4
+
+# 同一个号源连续多少次「没走到确认页」就熔断放弃（页面坏掉时不至于整晚空转，重启监控可重置）
+MAX_NAV_FAILURES = 3
+
+# App 通道下没走到确认页（页面坏掉/渲染失败）时，隔多久再去看一眼
+APP_RETRY_SECONDS = 240
 
 def _build_config(args: argparse.Namespace) -> Config:
     load_env(getattr(args, "env", None))
@@ -66,9 +74,15 @@ def _make_handler(cfg: Config, client: Client):
     # 本次运行一旦成功挂到号就停止，避免给其他医生/时段再下一单
     success = False
     history_checked = False
+    env_notice_at = 0.0
+    nav_notice_at = 0.0
+    # 每个号源「没走到确认页」的连续失败次数：只在本进程内累计，重启监控即重置
+    nav_failures: dict[str, int] = {}
+    # 每个号源下次允许去 App 里看一眼的时间戳（App 内约满时降温，避免每轮都白跑）
+    slot_cooldown: dict[str, float] = {}
 
     def handle(fresh: list[Slot], current: list[Slot], state: State) -> bool:
-        nonlocal success, history_checked
+        nonlocal success, history_checked, env_notice_at, nav_notice_at
         for slot in fresh:
             doctor = cfg.doctor(slot.doctor_id)
             link = doctor.page_url(cfg.unit_id, cfg.dep_id) if doctor else ""
@@ -86,12 +100,22 @@ def _make_handler(cfg: Config, client: Client):
         if not history_checked:
             history_checked = True
             if state.data.get("orders"):
-                logger.info(f"已存在挂号记录，本次运行不再自动挂号（如需重新挂号请清空 {cfg.state_file}）")
+                logger.info(
+                    f"已存在挂号记录，本次运行不再自动挂号（如需重新挂号请加 --clear 重启监控："
+                    f"uv run health160 watch --live --clear）"
+                )
         if success or state.data.get("orders"):
             return success
 
-        for slot in current:
+        # 日期尽量远：先尝试最远日期的号源（越近越容易被抢掉/被退号轮转）
+        for slot in sorted(current, key=lambda s: s.date, reverse=True):
             if state.has_order(slot.slot_key):
+                continue
+            if state.app_full(slot.slot_key):
+                continue
+            if time.time() < slot_cooldown.get(slot.slot_key, 0):
+                continue
+            if nav_failures.get(slot.slot_key, 0) >= MAX_NAV_FAILURES:
                 continue
             used = state.attempts(slot.slot_key)
             if used >= cfg.max_book_attempts:
@@ -102,6 +126,40 @@ def _make_handler(cfg: Config, client: Client):
                 result = rpa.book_in_app(cfg, slot, live=not cfg.dry_run)
             else:
                 result = booker.attempt(cfg, client, slot)
+            if result.status == "env_error":
+                # 锁屏、窗口缺失、App 未登录等环境问题不算挂号尝试，处理后下一轮会继续抢
+                state.reset_attempt(slot.slot_key)
+                state.save()
+                logger.info(f"自动挂号未执行（环境不可用）：{result.message}")
+                if time.time() - env_notice_at > 600:
+                    env_notice_at = time.time()
+                    title = "自动挂号未执行：App 未登录" if "未登录" in result.message else "自动挂号未执行：环境不可用"
+                    notify.notify(
+                        cfg,
+                        title,
+                        result.message + "\n处理好后会自动继续，无需重启监控",
+                    )
+                continue
+            if result.status == "nav_error":
+                # 没走到确认页（弹窗遮挡、找不到入口等）：App 里没提交过订单，不算挂号尝试；
+                # 但同一号源连续失败要有熔断，避免页面结构坏掉时每轮空转
+                state.reset_attempt(slot.slot_key)
+                state.save()
+                fails = nav_failures[slot.slot_key] = nav_failures.get(slot.slot_key, 0) + 1
+                slot_cooldown[slot.slot_key] = time.time() + APP_RETRY_SECONDS
+                logger.info(f"自动挂号没走到确认页（该号源连续第 {fails} 次）：{result.message}")
+                if fails >= MAX_NAV_FAILURES:
+                    logger.info(f"{slot.describe()} 连续 {fails} 次没走到确认页，本次运行不再尝试该号源")
+                    notify.notify(
+                        cfg,
+                        "自动挂号连续失败，暂停该号源",
+                        f"{result.message}\n同一号源连续 {fails} 次没走到确认页，本次运行不再自动尝试；"
+                        "处理后重启监控即可恢复。",
+                    )
+                elif time.time() - nav_notice_at > 600:
+                    nav_notice_at = time.time()
+                    notify.notify(cfg, "自动挂号没走到确认页", result.message + "\n先跳过，下一轮继续尝试")
+                continue
             if result.status == "login_required":
                 state.reset_attempt(slot.slot_key)
                 state.save()
@@ -111,6 +169,15 @@ def _make_handler(cfg: Config, client: Client):
                     "自动挂号失败：登录态失效",
                     "在另一个终端运行 uv run health160 login 即可，监控无需重启\n" + result.message,
                 )
+                continue
+
+            if result.status == "no_slot" and cfg.book_mode == "app":
+                # 接口说有号、App 里却约满：不再跑 App，继续监控接口，
+                # 等这个号源从接口消失（重新放号）时 app_full 标记会被自动清掉，才会再试
+                state.mark_app_full(slot.slot_key)
+                state.reset_attempt(slot.slot_key)
+                state.save()
+                logger.info(f"App 内该日期没号，先跳过该号源，继续监控接口：{result.message}")
                 continue
 
             state.record_attempt(slot.slot_key, result.status, result.message)
@@ -172,20 +239,116 @@ def _startup_alert(cfg: Config, client: Client) -> None:
             f"每 {cfg.interval} 秒检查一次，覆盖未来 {cfg.days} 天",
             "自动挂号：" + ("开启" if cfg.auto_book else "关闭"),
             f"登录态：{logged_in}",
+            f"进程 PID {os.getpid()}，运行 uv run health160 status 可随时查看状态",
         )
     )
     notify.notify(cfg, "健康160 监控已启动", body)
 
+def _make_summary(cfg: Config, client: Client):
+    """每 24 小时推送一条监控总结，让用户知道这段时间到底有没有号"""
+
+    def send(stats: dict) -> None:
+        elapsed = int(stats["elapsed"])
+        if elapsed < 120:
+            span, period = "刚启动", "启动后首轮"
+        else:
+            hours, minutes = divmod(elapsed // 60, 60)
+            span = f"{hours} 小时 {minutes} 分钟" if hours else f"{minutes} 分钟"
+            period = "距上次总结"
+        try:
+            logged_in = client.is_logged_in()
+        except (ApiError, LoginRequired):
+            logged_in = False
+        lines = stats["lines"][:12] or ["未返回排班"]
+        headline = (
+            f"{period}发现 {stats['found']} 个新号源"
+            if stats["found"]
+            else f"{period}没有出现新号源"
+        )
+        body = "\n".join(
+            (
+                cfg.title(),
+                f"监控已运行 {span}，扫描 {stats['rounds']} 轮",
+                f"{headline}；当前可约 {stats['available']} 个，已下单 {stats['orders']} 单",
+                "登录态：" + ("正常" if logged_in else "已失效，请运行 uv run health160 login"),
+                "当前排班：",
+                *lines,
+            )
+        )
+        if stats["found"]:
+            title = f"健康160 监控日报（发现号源 {stats['found']} 个）"
+        elif stats["available"]:
+            title = f"健康160 监控日报（有号 {stats['available']} 个）"
+        else:
+            title = "健康160 监控日报（暂无号源）"
+        notify.notify(cfg, title, body)
+
+    return send
+
+
 def cmd_watch(cfg: Config, args: argparse.Namespace) -> int:
-    client = Client(cfg)
-    _startup_alert(cfg, client)
-    monitor.watch(
-        cfg,
-        client,
-        on_found=_make_handler(cfg, client),
-        once=args.once,
-        on_login_required=lambda: _login_expired_alert(cfg),
-    )
+    try:
+        lock = monitor.acquire_lock(cfg)
+    except monitor.AlreadyRunning as exc:
+        logger.info(str(exc))
+        return EXIT_FAILED
+    logger.info(f"已获取监控锁：{monitor.lock_file(cfg)}（PID {os.getpid()}）")
+    if getattr(args, "clear", False):
+        cleared = State(cfg.state_file)
+        cleared.clear()
+        cleared.save()
+        logger.info(f"已清空挂号记录（{cfg.state_file}）：orders / attempts / alerted 归零，会重新自动挂号")
+    try:
+        client = Client(cfg)
+        _startup_alert(cfg, client)
+        monitor.watch(
+            cfg,
+            client,
+            on_found=_make_handler(cfg, client),
+            once=args.once,
+            on_login_required=lambda: _login_expired_alert(cfg),
+            on_summary=_make_summary(cfg, client),
+        )
+    finally:
+        monitor.release_lock(lock)
+        rpa.drop_awake()
+    return 0
+
+def _last_log_line(cfg: Config) -> str:
+    try:
+        with open(cfg.log_file, encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return ""
+    return lines[-1].strip() if lines else ""
+
+def cmd_status(cfg: Config, _args: argparse.Namespace) -> int:
+    last = _last_log_line(cfg)
+    logger.setup(None)  # 状态查询只打印到终端，不写进监控日志
+    info = monitor.lock_status(cfg)
+    if info["running"]:
+        uptime = int(time.time() - info["started"]) if info["started"] else 0
+        if uptime >= 3600:
+            span = f"{uptime // 3600} 小时 {uptime % 3600 // 60} 分钟"
+        else:
+            span = f"{max(uptime, 0) // 60} 分钟"
+        logger.info(f"监控进程：运行中（PID {info['pid']}，已运行 {span}）")
+    else:
+        pids = monitor.watch_pids()
+        if pids:
+            logger.info(f"监控进程：运行中（PID {'、'.join(map(str, pids))}，未持单实例锁，建议重启以启用锁）")
+        else:
+            logger.info("监控进程：未运行")
+    try:
+        screen = rpa.AppBooking.lock_state()
+        locked = "锁屏中" if screen.get("locked") else "已解锁"
+        asleep = "，屏幕已熄" if screen.get("displayAsleep") else ""
+        logger.info(f"屏幕：{locked}{asleep}（source={screen.get('source')}）")
+    except rpa.RpaError as exc:
+        logger.info(f"屏幕：状态未知（{exc}）")
+    if last:
+        logger.info(f"最近记录：{last}")
+    logger.info(f"状态文件：{cfg.state_file}")
     return 0
 
 def cmd_login(cfg: Config, args: argparse.Namespace) -> int:
@@ -250,6 +413,8 @@ def cmd_schedule(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_book(cfg: Config, args: argparse.Namespace) -> int:
     client = Client(cfg)
     doctor = cfg.doctor(args.doctor_id) or next(iter(cfg.doctors))
+    if args.doctor_id and doctor.doctor_id != str(args.doctor_id):
+        doctor = Doctor(doctor_id=str(args.doctor_id), name=f"医生{args.doctor_id}")
     slot = Slot(
         doctor_id=doctor.doctor_id,
         doctor_name=doctor.name,
@@ -259,8 +424,8 @@ def cmd_book(cfg: Config, args: argparse.Namespace) -> int:
         state="有号",
         state_msg="",
     )
-    logger.info(f"尝试挂号：{slot.describe()} dry_run={cfg.dry_run}")
-    result = booker.attempt(cfg, client, slot)
+    logger.info(f"尝试挂号：{slot.describe()} dry_run={cfg.dry_run} mode={getattr(args, 'mode', '') or cfg.book_mode}")
+    result = booker.attempt(cfg, client, slot, getattr(args, "mode", "") or cfg.book_mode)
     logger.info(f"结果：{result.status} | {result.message}")
     if result.pay_url:
         logger.info(f"支付链接：{result.pay_url}")
@@ -284,7 +449,10 @@ def cmd_book_app(cfg: Config, args: argparse.Namespace) -> int:
         state_msg="",
     )
     logger.info(f"App 内挂号：{doctor}（提交={'是' if not cfg.dry_run else '否，仅走到确认页'}）")
-    result = rpa.book_in_app(cfg, slot, live=not cfg.dry_run)
+    try:
+        result = rpa.book_in_app(cfg, slot, live=not cfg.dry_run)
+    finally:
+        rpa.drop_awake()
     logger.info(f"结果：{result.status} | {result.message}")
     if result.status == "success":
         notify.notify(cfg, "App 挂号已提交", f"{doctor}\n请尽快在 App 内支付")
@@ -313,7 +481,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=argparse.SUPPRESS, help="监控未来几天")
     p.add_argument("--live", action="store_true", default=argparse.SUPPRESS, help="发现号源后真实下单（关闭 DRY_RUN）")
     p.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help="强制 DRY_RUN")
+    p.add_argument(
+        "--clear",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="启动前清空挂号记录（orders/attempts/alerted），取消预约后可重新自动挂号",
+    )
     p.set_defaults(func=cmd_watch)
+
+    p = sub.add_parser("status", help="查看监控进程是否在运行、屏幕是否锁屏")
+    p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("login", help="打开本机浏览器登录，自动把 Cookie 写入 .env")
     p.add_argument("--timeout", type=int, default=300, help="等待登录的秒数，默认 300")
@@ -336,6 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--date", help="就诊日期 YYYY-MM-DD，默认今天")
     p.add_argument("--live", action="store_true", help="真实提交订单")
     p.add_argument("--dry-run", action="store_true", help="只演练不提交")
+    p.add_argument("--mode", choices=["api", "appapi"], help="api=H5 通道，appapi=App 通道直连")
     p.set_defaults(func=cmd_book)
 
     p = sub.add_parser("book-app", help="用界面自动化在健康160 App 内挂号")

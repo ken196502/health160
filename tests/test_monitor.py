@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -43,6 +44,46 @@ def test_watch_silent_on_plain_errors() -> None:
     alerts: list[int] = []
     monitor.watch(_cfg(), FlakyClient(), once=True, on_login_required=lambda: alerts.append(1))
     assert alerts == []
+
+
+def test_watch_parks_app_on_follow_list(monkeypatch, tmp_path: Path) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(monitor.rpa, "hold_awake", lambda seconds=900: None)
+    monkeypatch.setattr(monitor.rpa, "ensure_follow_list", lambda cfg: calls.append(1))
+    cfg = _cfg(state_dir=tmp_path, auto_book=True, book_mode="app")
+    monitor.watch(cfg, FlakyClient(), once=True)
+    assert calls == [1]
+
+
+def test_watch_skips_app_guard_without_app_booking(monkeypatch, tmp_path: Path) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(monitor.rpa, "ensure_follow_list", lambda cfg: calls.append(1))
+    monitor.watch(_cfg(state_dir=tmp_path), FlakyClient(), once=True)
+    assert calls == []
+
+
+def test_watch_lock_blocks_second_instance(tmp_path: Path) -> None:
+    cfg = _cfg(state_dir=tmp_path)
+    handle = monitor.acquire_lock(cfg)
+    try:
+        info = monitor.lock_status(cfg)
+        assert info["running"] is True
+        assert info["pid"] == os.getpid()
+        try:
+            monitor.acquire_lock(cfg)
+        except monitor.AlreadyRunning as exc:
+            assert exc.pid == os.getpid()
+        else:
+            raise AssertionError("第二个监控实例应当被拒绝")
+    finally:
+        monitor.release_lock(handle)
+    assert monitor.lock_status(cfg)["running"] is False
+
+
+def test_stale_lock_file_reports_not_running(tmp_path: Path) -> None:
+    cfg = _cfg(state_dir=tmp_path)
+    monitor.lock_file(cfg).write_text('{"pid": 999999}', encoding="utf-8")
+    assert monitor.lock_status(cfg)["running"] is False
 
 if __name__ == "__main__":
     for name, func in sorted(globals().items()):

@@ -48,6 +48,18 @@ class State:
         for key in [k for k in attempts if k not in alive_keys]:
             attempts.pop(key, None)
 
+    def app_full(self, slot_key: str) -> bool:
+        return slot_key in (self.data.get("app_full") or {})
+
+    def mark_app_full(self, slot_key: str) -> None:
+        """接口说有号、App 里却约满：先不跑 App，继续监控接口，等这个号源从接口消失再重新尝试"""
+        (self.data.setdefault("app_full", {}))[slot_key] = int(time.time())
+
+    def forget_missing_app_full(self, alive_keys: set[str]) -> None:
+        app_full = self.data.setdefault("app_full", {})
+        for key in [k for k in app_full if k not in alive_keys]:
+            app_full.pop(key, None)
+
     def has_order(self, slot_key: str) -> bool:
         return any(order.get("slot") == slot_key for order in self.data.get("orders") or [])
 
@@ -61,6 +73,13 @@ class State:
 
     def reset_attempt(self, slot_key: str) -> None:
         (self.data.setdefault("attempts", {})).pop(slot_key, None)
+
+    def clear(self) -> None:
+        """清空挂号记录 / 尝试次数 / 已提醒标记 / App 内约满标记（取消预约后重新抢号用），保留运行统计"""
+        self.data["orders"] = []
+        self.data["attempts"] = {}
+        self.data["alerted"] = {}
+        self.data["app_full"] = {}
 
     def record_order(self, slot_key: str, order: dict) -> None:
         orders = self.data.setdefault("orders", [])
