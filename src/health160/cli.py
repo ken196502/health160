@@ -230,18 +230,19 @@ def _login_expired_alert(cfg: Config) -> None:
         "Cookie 已过期。另开一个终端运行 uv run health160 login 重新登录即可，监控进程不需要重启。",
     )
 
-def _startup_alert(cfg: Config, client: Client) -> None:
+def _startup_alert(cfg: Config, client: Client, app_status: str = "") -> None:
     logged_in = "正常" if client.is_logged_in() else "已失效，请运行 uv run health160 login"
-    body = "\n".join(
-        (
-            cfg.title(),
-            "医生：" + "、".join(d.name for d in cfg.doctors),
-            f"每 {cfg.interval} 秒检查一次，覆盖未来 {cfg.days} 天",
-            "自动挂号：" + ("开启" if cfg.auto_book else "关闭"),
-            f"登录态：{logged_in}",
-            f"进程 PID {os.getpid()}，运行 uv run health160 status 可随时查看状态",
-        )
-    )
+    lines = [
+        cfg.title(),
+        "医生：" + "、".join(d.name for d in cfg.doctors),
+        f"每 {cfg.interval} 秒检查一次，覆盖未来 {cfg.days} 天",
+        "自动挂号：" + ("开启" if cfg.auto_book else "关闭"),
+        f"登录态：{logged_in}",
+    ]
+    if app_status:
+        lines.append(f"App 状态：{app_status}")
+    lines.append(f"进程 PID {os.getpid()}，运行 uv run health160 status 可随时查看状态")
+    body = "\n".join(lines)
     notify.notify(cfg, "健康160 监控已启动", body)
 
 def _make_summary(cfg: Config, client: Client):
@@ -300,7 +301,16 @@ def cmd_watch(cfg: Config, args: argparse.Namespace) -> int:
         logger.info(f"已清空挂号记录（{cfg.state_file}）：orders / attempts / alerted 归零，会重新自动挂号")
     try:
         client = Client(cfg)
-        _startup_alert(cfg, client)
+        app_status = ""
+        if cfg.auto_book and cfg.book_mode == "app":
+            try:
+                rpa.ensure_follow_list(cfg)
+                app_status = "正常（已停在「我的关注」列表）"
+            except rpa.EnvBlocked as exc:
+                app_status = f"不可用：{exc}"
+            except rpa.RpaError as exc:
+                app_status = f"异常：{exc}"
+        _startup_alert(cfg, client, app_status)
         monitor.watch(
             cfg,
             client,

@@ -211,6 +211,11 @@ class AppBooking:
         while time.time() < deadline:
             if not self.screen_locked():
                 logger.info("屏幕已解锁，继续自动挂号")
+                notify.notify(
+                    self.cfg,
+                    "屏幕已解锁，监控恢复正常",
+                    "锁屏恢复后自动挂号继续运行中",
+                )
                 time.sleep(1.0)
                 return
             hold_awake()
